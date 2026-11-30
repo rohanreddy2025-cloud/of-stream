@@ -1,0 +1,6 @@
+base58
+cbor2
+zstandard
+websockets
+certifi
+protobuf>=5

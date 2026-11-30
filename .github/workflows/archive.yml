@@ -1,0 +1,54 @@
+name: archive
+on:
+  workflow_dispatch:
+    inputs:
+      jobs:
+        description: 'JSON list of {"e": epoch, "iv": "start:stop:clean:tag ..."} byte pieces'
+        required: true
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        job: ${{ fromJson(inputs.jobs) }}
+    env:
+      E: ${{ matrix.job.e }}
+      IV: ${{ matrix.job.iv }}
+      J: ${{ matrix.job.j }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q -r requirements.txt
+      - name: release for results + status
+        run: gh release create epoch-$E --title "epoch $E" --notes "$IV" || true
+      - name: stream the epoch's byte pieces in parallel
+        run: |
+          echo "cpus $(nproc)"
+          pids=""
+          for spec in $IV; do
+            IFS=: read s t c g <<< "$spec"
+            python -u -m fomo.archive iv $E --start $s --stop $t --clean $c --tag $g > log_$g.txt 2>&1 &
+            pids="$pids $!"
+          done
+          ( while sleep 600; do { date -u; echo "cpus $(nproc) load $(cut -d' ' -f1-3 /proc/loadavg)"; tail -qn1 log_*.txt; } > status-$E-$J.txt; gh release upload epoch-$E status-$E-$J.txt --clobber || true; done ) &
+          mon=$!
+          fail=0
+          for p in $pids; do wait $p || fail=1; done
+          kill $mon || true
+          tail -n3 log_*.txt
+          exit $fail
+      - name: upload (also on failure, so partial work is kept)
+        if: always()
+        run: |
+          { date -u; tail -qn2 log_*.txt; } > status-$E-$J.txt || true
+          tar -cf epoch-$E-$J.tar -C data_of/parts $E
+          split -b 1900m -d epoch-$E-$J.tar epoch-$E-$J.tar.part
+          gh release upload epoch-$E epoch-$E-$J.tar.part* status-$E-$J.txt --clobber
