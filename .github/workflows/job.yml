@@ -1,0 +1,54 @@
+name: job
+run-name: job ${{ inputs.run }}
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: 'run id'
+        required: true
+      data:
+        description: 'data id'
+        required: true
+      tasks:
+        description: 'JSON list of task indexes'
+        required: true
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        t: ${{ fromJson(inputs.tasks) }}
+    env:
+      R: ${{ inputs.run }}
+      D: ${{ inputs.data }}
+      T: ${{ matrix.t }}
+      K: ${{ secrets.JOB_KEY }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q numpy==2.4.6 scipy==1.17.1 scikit-learn==1.9.1
+      - name: fetch
+        run: |
+          mkdir w && cd w
+          gh release download data-$D -p 'in.part*'
+          cat in.part* | openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -pass env:K | tar -xf -
+          rm in.part*
+          gh release download job-$R -p 'spec.enc'
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -pass env:K -in spec.enc | tar -xf -
+      - name: work
+        run: cd w && python -u w.py $T > log.txt 2>&1
+      - name: return
+        if: always()
+        run: |
+          cd w
+          if [ -f out/$T.npz ]; then f=out-$T.enc; tar -cf - out/$T.npz log.txt | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -salt -pass env:K -out $f
+          else f=err-$T.enc; tar -cf - log.txt | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -salt -pass env:K -out $f; fi
+          gh release upload job-$R $f --clobber
