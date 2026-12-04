@@ -1,0 +1,75 @@
+name: nightly-pack
+run-name: nightly-pack ${{ inputs.days }}
+# FOMO nightly, step 1 (cloud): build the encrypted day package nl-day-E from the encrypted mirrored inputs nl-in-E
+# (code + data at their original paths), then start the judging run (nightly.yml). Every input/output is an AES-256
+# encrypted release asset (JOB_KEY secret); all program output goes into the encrypted pack log, nothing readable here.
+# It never deploys anything. Switch off: gh workflow disable nightly-pack (and nightly).
+on:
+  workflow_dispatch:
+    inputs:
+      days:
+        description: 'label only; the job packs every nl-in-E that has no nl-day-E yet'
+        required: false
+        default: ''
+      judge:
+        description: 'start nightly.yml (mode run) afterwards: yes | no'
+        required: false
+        default: 'yes'
+concurrency:
+  group: nightly-pack
+  cancel-in-progress: false
+permissions:
+  contents: write
+  actions: write
+env:
+  K: ${{ secrets.JOB_KEY }}
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  NL_CLOUD: '1'
+  NUMBA_NUM_THREADS: '4'
+  DEC: openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -pass env:K
+  ENC: openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -salt -pass env:K
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q numpy==2.4.6 pandas==3.1.1 pyarrow==26.0.1 scipy==1.17.1 scikit-learn==1.9.1 numba==0.68.1 llvmlite==0.50.0 joblib==1.6.0 threadpoolctl==3.8.0
+      - name: mirror
+        run: |
+          sudo mkdir -p /Users/rohanreddy && sudo chown "$USER" /Users/rohanreddy
+          mkdir -p /tmp/m && cd /tmp/m
+          gh release download nl-mirror -p 'static.enc.part*'
+          cat static.enc.part* | $DEC | tar -xf - -C /
+          rm -f static.enc.part*
+          echo "static mirror in place"
+      - name: pack
+        run: |
+          NLD=$(ls -d /Users/rohanreddy/.claude/jobs/*/tmp/v5r/NIGHTLY | head -1)
+          have=$(gh release list -L 200 --json tagName --jq '.[].tagName')
+          ok=0; bad=0
+          for tag in $(echo "$have" | grep '^nl-in-' | sort); do
+            E=${tag#nl-in-}
+            if echo "$have" | grep -qx "nl-day-$E"; then gh release delete $tag --yes --cleanup-tag; continue; fi
+            mkdir -p /tmp/d$E && cd /tmp/d$E
+            gh release download $tag -p 'in.part*'
+            cat in.part* | $DEC | tar -xf - -C / && rm -f in.part*
+            cd /tmp
+            if python -u -W ignore $NLD/pack_cloud.py $E > pack_$E.txt 2>&1; then
+              ok=$((ok+1)); gh release delete $tag --yes --cleanup-tag; echo "epoch packed"
+            else
+              bad=$((bad+1)); echo "epoch FAILED (see encrypted pack log)"
+            fi
+            tar -cf - pack_$E.txt -C $NLD logs | $ENC -out pack-$E-$(date -u +%m%d%H%M).enc
+            gh release view nl-packlog > /dev/null 2>&1 || gh release create nl-packlog --title p --notes x
+            gh release upload nl-packlog pack-$E-*.enc --clobber; rm -f pack-$E-*.enc
+          done
+          echo "packed $ok, failed $bad"
+          echo "OK=$ok" >> $GITHUB_ENV
+          [ "$bad" = "0" ]
+      - name: judge
+        if: always() && inputs.judge != 'no' && env.OK != '0' && env.OK != ''
+        run: gh workflow run nightly.yml -f mode=run -f days=
