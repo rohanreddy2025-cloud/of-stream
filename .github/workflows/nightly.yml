@@ -1,0 +1,149 @@
+name: nightly
+run-name: nightly ${{ github.event_name }} ${{ inputs.mode }} ${{ inputs.days }}
+# FOMO nightly champion/challenger retrain (audit C8 + C15). All code and data are AES-256 encrypted release assets
+# (nl-code, nl-day-*, nl-base-*); the key is the JOB_KEY secret. Nothing readable is printed to this public log.
+# It never deploys anything. Switch off: disable this workflow (gh workflow disable nightly) or delete this file.
+on:
+  schedule:
+    - cron: '7 6 * * *'          # 06:07 UTC = 00:07 CST
+  workflow_dispatch:
+    inputs:
+      days:
+        description: 'epochs to judge, comma list (blank = every new packaged epoch)'
+        required: false
+        default: ''
+      mode:
+        description: 'run | init | seed'
+        required: false
+        default: 'run'
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+permissions:
+  contents: write
+env:
+  K: ${{ secrets.JOB_KEY }}
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  DAYS: ${{ inputs.days }}
+  MODE: ${{ inputs.mode || 'run' }}
+  DEC: openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -pass env:K
+  ENC: openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -salt -pass env:K
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    outputs:
+      tasks: ${{ steps.p.outputs.tasks }}
+      n: ${{ steps.p.outputs.n }}
+      rid: ${{ steps.p.outputs.rid }}
+    steps:
+      - name: copy base data releases (mode seed)
+        if: env.MODE == 'seed' || env.MODE == 'init'
+        run: |
+          for pair in "pick:data-vd6f93d8c5e300e4" "exit:data-rx3ca2f3a98a1113"; do
+            n=${pair%%:*}; src=${pair#*:}
+            if gh release view nl-base-$n > /dev/null 2>&1; then continue; fi
+            mkdir -p s_$n && gh release download $src -p 'in.part*' -D s_$n
+            gh release create nl-base-$n --title b --notes x
+            gh release upload nl-base-$n s_$n/*
+            rm -rf s_$n
+          done
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q numpy==2.4.6 pandas==3.1.1
+      - id: p
+        name: plan
+        run: |
+          rid=$(date -u +%m%d%H%M)$RANDOM
+          mkdir w && cd w
+          gh release download nl-code -p code.enc
+          $DEC -in code.enc | tar -xf -
+          mkdir -p state
+          if gh release download nl-state -p state.enc > /dev/null 2>&1; then $DEC -in state.enc | tar -xf -; fi
+          python -u nw.py plan "$DAYS" "$MODE" > plan_log.txt 2>&1
+          n=$(cat n.txt)
+          echo "n=$n" >> $GITHUB_OUTPUT
+          echo "tasks=$(cat tasks.txt)" >> $GITHUB_OUTPUT
+          echo "rid=$rid" >> $GITHUB_OUTPUT
+          if [ "$n" != "0" ]; then
+            gh release create nl-run-$rid --title r --notes x
+            tar -cf - plan.json plan_log.txt | $ENC -out plan.enc
+            gh release upload nl-run-$rid plan.enc
+          fi
+          echo "tasks planned: $n"
+  work:
+    needs: plan
+    if: needs.plan.outputs.n != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        t: ${{ fromJson(needs.plan.outputs.tasks) }}
+    env:
+      RID: ${{ needs.plan.outputs.rid }}
+      T: ${{ matrix.t }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q numpy==2.4.6 scipy==1.17.1 scikit-learn==1.9.1 numba==0.68.1 pandas==3.1.1
+      - name: work
+        run: |
+          mkdir w && cd w
+          gh release download nl-code -p code.enc && $DEC -in code.enc | tar -xf -
+          gh release download nl-run-$RID -p plan.enc && $DEC -in plan.enc | tar -xf -
+          python -u nw.py task $T > log.txt 2>&1 || echo "task failed"
+      - name: return
+        if: always()
+        run: |
+          mkdir -p w && cd w
+          [ -f log.txt ] || echo "setup failed" > log.txt
+          if [ -f out/$T.npz ]; then f=out-$T.enc; tar -cf - out/$T.npz log.txt | $ENC -out $f
+          else f=err-$T.enc; tar -cf - log.txt | $ENC -out $f; fi
+          for i in 1 2 3 4 5; do gh release upload nl-run-$RID $f --clobber && break; sleep $((i*5)); done
+  report:
+    needs: [plan, work]
+    if: always() && needs.plan.outputs.n != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      RID: ${{ needs.plan.outputs.rid }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -q numpy==2.4.6 scipy==1.17.1 scikit-learn==1.9.1 numba==0.68.1 pandas==3.1.1
+      - name: report
+        run: |
+          mkdir w && cd w
+          gh release download nl-code -p code.enc && $DEC -in code.enc | tar -xf -
+          mkdir -p state out logs
+          if gh release download nl-state -p state.enc > /dev/null 2>&1; then $DEC -in state.enc | tar -xf -; fi
+          mkdir r && gh release download nl-run-$RID -D r
+          $DEC -in r/plan.enc | tar -xf -
+          for f in r/out-*.enc r/err-*.enc; do
+            [ -f "$f" ] || continue
+            b=$(basename $f .enc); t=${b#*-}; mkdir -p o_$t
+            $DEC -in $f | tar -xf - -C o_$t
+            [ -f o_$t/out/$t.npz ] && mv o_$t/out/$t.npz out/
+            mv o_$t/log.txt logs/$b.txt; rm -rf o_$t
+          done
+          ok=0; python -u nw.py report > report_log.txt 2>&1 && ok=1
+          tag=$(date -u +%Y%m%d_%H%M)
+          mkdir -p rep models_out
+          tar -cf - rep models_out logs report_log.txt plan_log.txt plan.json | $ENC -out rep-$tag.enc
+          gh release view nl-rep > /dev/null 2>&1 || gh release create nl-rep --title rep --notes x
+          gh release upload nl-rep rep-$tag.enc --clobber
+          if [ "$ok" = "1" ]; then
+            tar -cf - state | $ENC -out state.enc
+            gh release view nl-state > /dev/null 2>&1 || gh release create nl-state --title s --notes x
+            gh release upload nl-state state.enc --clobber
+            gh release delete nl-run-$RID --yes --cleanup-tag
+            echo "report ok"
+          else
+            echo "report FAILED (run release kept for a re-run)"; exit 1
+          fi
