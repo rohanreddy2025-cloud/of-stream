@@ -11,6 +11,10 @@ on:
         description: 'label only; the job packs every nl-in-E that has no nl-day-E yet'
         required: false
         default: ''
+      verify:
+        description: 'one-time check: rebuild epoch E from nl-in-E WITHOUT uploading (compare with the Mac build)'
+        required: false
+        default: ''
       judge:
         description: 'start nightly.yml (mode run) afterwards: yes | no'
         required: false
@@ -46,7 +50,18 @@ jobs:
           cat static.enc.part* | $DEC | tar -xf - -C /
           rm -f static.enc.part*
           echo "static mirror in place"
+      - name: verify
+        if: inputs.verify != ''
+        run: |
+          NLD=$(ls -d /Users/rohanreddy/.claude/jobs/*/tmp/v5r/NIGHTLY | head -1); E=${{ inputs.verify }}
+          mkdir -p /tmp/v$E && cd /tmp/v$E && gh release download nl-in-$E -p 'in.part*'
+          cat in.part* | $DEC | tar -xf - -C / && rm -f in.part* && cd /tmp
+          python -u -W ignore $NLD/pack_cloud.py $E --no-upload > verify_$E.txt 2>&1 || echo "verify run failed"
+          tar -cf - verify_$E.txt -C $NLD logs | $ENC -out verify-$E-$(date -u +%m%d%H%M).enc
+          gh release upload nl-packlog verify-$E-*.enc --clobber
+          gh release delete nl-in-$E --yes --cleanup-tag
       - name: pack
+        if: inputs.verify == ''
         run: |
           NLD=$(ls -d /Users/rohanreddy/.claude/jobs/*/tmp/v5r/NIGHTLY | head -1)
           have=$(gh release list -L 200 --json tagName --jq '.[].tagName')
@@ -71,5 +86,5 @@ jobs:
           echo "OK=$ok" >> $GITHUB_ENV
           [ "$bad" = "0" ]
       - name: judge
-        if: always() && inputs.judge != 'no' && env.OK != '0' && env.OK != ''
+        if: always() && inputs.verify == '' && inputs.judge != 'no' && env.OK != '0' && env.OK != ''
         run: gh workflow run nightly.yml -f mode=run -f days=
